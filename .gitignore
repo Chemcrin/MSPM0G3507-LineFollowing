@@ -1,0 +1,36 @@
+# CCS / SysConfig build output
+/Debug/
+/Release/
+/build/
+/out/
+
+# Generated clangd configuration and local IDE state
+.clangd
+.cache/
+.metadata/
+/.theia/
+
+# Compiler output, firmware binaries and build logs
+*.o
+*.obj
+*.d
+*.d_raw
+*.out
+*.elf
+*.axf
+*.map
+*.hex
+*.bin
+*.su
+*.gcda
+*.gcno
+*.log
+
+# Temporary files and local backups
+*.tmp
+*.temp
+*.bak
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
