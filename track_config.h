@@ -13,6 +13,7 @@
 #define TRACK_MAX_PWM 450.0f
 #define TRACK_APPROACH_PWM 180.0f
 #define TRACK_TURN_MAX_PWM 300.0f
+#define TRACK_RIGHT_SEARCH_PWM 180.0f // Right pivot after a left turn misses the line.
 #define TRACK_TEST_PWM 180.0f
 #define TRACK_PWM_SLEW_PER_S 3000.0f
 #define TRACK_LINE_KP 11.0f // Line position -> deg/s.
@@ -22,11 +23,11 @@
 #define TRACK_RATE_KI 0.8f
 #define TRACK_RATE_KD 0.05f // Measured-rate derivative -> PWM permille.
 
-#define TRACK_TURN_ANGLE_KP 3.0f
+#define TRACK_TURN_ANGLE_KP 2.80f
 #define TRACK_MAX_RATE_DPS 140.0f
 
 // Start at AB midpoint, travel counterclockwise. These need track calibration.
-#define TRACK_CORNER_ADVANCE_MS 180U // Probe-to-axle travel before pivoting.
+#define TRACK_CORNER_ADVANCE_MS 220U // Probe-to-axle travel before pivoting.
 #define TRACK_CORNER_LOCKOUT_MS 500U
 #define TRACK_LOST_LINE_MS 2000U
 #define TRACK_FINAL_HALF_MS 0U // 0: learn first half-edge time; >0: fixed time.

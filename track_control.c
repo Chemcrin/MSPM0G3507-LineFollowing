@@ -14,7 +14,7 @@ bool track_active(const TrackControl *c)
 {
     return c->state == TRACK_FOLLOW || c->state == TRACK_APPROACH ||
            c->state == TRACK_TURN || c->state == TRACK_RETURN ||
-           c->state == TRACK_TEST;
+           c->state == TRACK_SEARCH_RIGHT || c->state == TRACK_TEST;
 }
 
 static void stop(TrackControl *c, TrackState state)
@@ -233,8 +233,8 @@ void track_update(TrackControl *c, const TrackInput *in)
 
     if (c->state == TRACK_TURN) {
         float e = c->turn_target - c->yaw;
-        // Finish rotation by angle/rate. The probes may still span a broad
-        // corner or miss the next edge; following can advance and reacquire it.
+        // Finish rotation by angle/rate. If probes miss the next edge, pivot
+        // right to reacquire it; a visible broad corner can resume following.
         if (fabsf(e) < 6.0f && fabsf(c->rate) < 30.0f) {
             c->center_hold_ms += (uint16_t)elapsed;
         } else {
@@ -248,8 +248,8 @@ void track_update(TrackControl *c, const TrackInput *in)
             c->corner_armed = false;
             c->center_hold_ms = c->corner_hold_ms = c->lost_ms = 0;
             c->line_error = c->previous_error = 0;
-            c->state = c->corners >= 4U * c->target_laps ?
-                       TRACK_RETURN : TRACK_FOLLOW;
+            c->state = !n ? TRACK_SEARCH_RIGHT :
+                c->corners >= 4U * c->target_laps ? TRACK_RETURN : TRACK_FOLLOW;
         } else {
             float desired = clip(e * TRACK_TURN_ANGLE_KP,
                                  -TRACK_MAX_RATE_DPS, TRACK_MAX_RATE_DPS);
@@ -258,6 +258,28 @@ void track_update(TrackControl *c, const TrackInput *in)
             drive(c, 0, desired, TRACK_TURN_MAX_PWM, dt);
             return;
         }
+    }
+    if (c->state == TRACK_SEARCH_RIGHT) {
+        if (n) {
+            // End the right pivot immediately, then resume following next tick.
+            // stop() also clears PID history from before the open-loop search.
+            stop(c, c->corners >= 4U * c->target_laps ? TRACK_RETURN : TRACK_FOLLOW);
+            c->state_ms = c->last_corner_ms = in->now_ms;
+            c->center_hold_ms = c->corner_hold_ms = c->lost_ms = 0;
+            c->line_error = c->previous_error = 0;
+            return;
+        }
+        c->lost_ms += (uint16_t)elapsed;
+        if (c->lost_ms >= TRACK_LOST_LINE_MS) {
+            track_fail(c, TRACK_ERROR_LOST);
+            return;
+        }
+        float pwm = clip(TRACK_RIGHT_SEARCH_PWM, 0, TRACK_TURN_MAX_PWM);
+        float step = TRACK_PWM_SLEW_PER_S * dt;
+        // Positive-left / negative-right produces clockwise rotation.
+        c->left_pwm += clip(pwm - c->left_pwm, -step, step);
+        c->right_pwm += clip(-pwm - c->right_pwm, -step, step);
+        return;
     }
     if (c->state == TRACK_APPROACH) {
         if ((uint32_t)(in->now_ms - c->state_ms) >= TRACK_CORNER_ADVANCE_MS) {
@@ -332,7 +354,7 @@ void track_update(TrackControl *c, const TrackInput *in)
 const char *track_state_name(TrackState state)
 {
     static const char *const names[] = {
-        "WAIT", "CAL", "READY", "FOLLOW", "ADVANCE", "TURN",
+        "WAIT", "CAL", "READY", "FOLLOW", "ADVANCE", "TURN", "SEARCH_R",
         "RETURN", "TEST", "DONE", "FAULT"
     };
     return names[state];
