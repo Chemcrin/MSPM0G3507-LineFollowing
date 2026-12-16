@@ -6,7 +6,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parents[1] / 'maixcam2_rect_center'))
-from vision.chassis import frame
+from vision.chassis import Chassis, frame
 
 # Keep host-only C out of the CCS source discovery path.
 HARNESS = r"""
@@ -34,11 +34,14 @@ int main(void) {
                 in.gyro_dps = gyro;
                 remote_tick(&remote, &car, in.now_ms);
                 track_update(&car, &in);
-                assert(car.left_pwm <= (float)TRACK_MAX_PWM && car.left_pwm >= -(float)TRACK_MAX_PWM);
-                assert(car.right_pwm <= (float)TRACK_MAX_PWM && car.right_pwm >= -(float)TRACK_MAX_PWM);
+                assert(car.left_pwm <= (float)TRACK_MAX_PWM && car.left_pwm >= 0);
+                assert(car.right_pwm <= (float)TRACK_MAX_PWM && car.right_pwm >= 0);
+                if (car.state != TRACK_FOLLOW) {
+                    assert(car.left_pwm == 0 && car.right_pwm == 0);
+                }
             }
             printf("%s %s %d %d %d %d\n", track_state_name(car.state), track_error_name(car.error),
-                   car.target_laps, car.corners, (int)car.left_pwm, (int)car.right_pwm);
+                   car.target_laps, car.completed_laps, (int)car.left_pwm, (int)car.right_pwm);
         } else if (step == 2) {
             remote_stop(&remote, &car, in.now_ms);
             puts("K1");
@@ -49,6 +52,10 @@ int main(void) {
             for (unsigned i=0; i<count; ++i) {
                 assert(scanf("%u", &byte) == 1);
                 if (remote_receive(&remote, &car, &in, byte, reply)) {
+                    uint8_t timing[REMOTE_TIMING];
+                    if (remote_timing(&car, reply, timing)) {
+                        for (unsigned j=0; j<REMOTE_TIMING; ++j) { printf("%02x", timing[j]); }
+                    }
                     for (unsigned j=0; j<REMOTE_FRAME; ++j) { printf("%02x", reply[j]); }
                 }
             }
@@ -86,7 +93,9 @@ def check(process):
     session = 7
     advance(1, 0)
     command('P', 1)
-    command('G', 3, 'B', 0)
+    command('G', 3, 'W', 3)
+    assert advance(10, 0).endswith('0 0')
+    command('S', 0, 'S', 0)
     advance(1)
     command('G', 3, 'X', 0)
     for session in (2, 3):
@@ -100,7 +109,9 @@ def check(process):
     bad[3] ^= 1
     assert not send(bad)
     assert advance(1).startswith('READY')
-    command('G', 5, 'R', 32)
+    command('G', 5, 'W', 1)
+    assert advance(1, 0xFF).startswith('MARK')
+    assert advance(1, 0xFF).startswith('FOLLOW')
     assert advance(1).endswith('18 18')
     command('G', 2, 'R', 32)
     assert advance(1).endswith('36 36')
@@ -109,45 +120,123 @@ def check(process):
     command('G', 0, 'X', 0)
 
 
-def laps(process):
-    def invoke(*fields):
-        print(*fields, file=process.stdin, flush=True)
-        line = process.stdout.readline()
-        assert line
+class Bridge:
+    """Byte-for-byte transport between the real Python and C state machines."""
+    def __init__(self, process):
+        self.proc = process
+        self.rx = bytearray()
+        self.tick = 0
+        assert self.invoke(1, 0, 24, 0).startswith('READY')
+
+    def invoke(self, *fields):
+        print(*fields, file=self.proc.stdin, flush=True)
+        line = self.proc.stdout.readline()
+        assert line, 'controller exited'
         return line.strip()
 
-    assert invoke(1, 0, 24, 0).startswith('READY')
-    for session, (task, n) in enumerate([(1, i) for i in range(1, 6)] + [(4, 1), (5, 2)], 10):
-        def send(op, arg=0):
-            data = frame(session, op, arg)
-            return bytes.fromhex(invoke(0, 6, *data))
+    def write(self, data):
+        self.rx.extend(bytes.fromhex(self.invoke(0, len(data), *data)))
+        return len(data)
 
-        assert send('P', task) == frame(session, 'A', 1)
-        assert send('G', n if task == 1 else 5) == frame(session, 'R', n << 5)
-        for corner in range(n * 4):
-            for _ in range(2):
-                assert send('H') == frame(session, 'R', (n << 5) | corner)
-                assert invoke(1, 30, 24, 0).startswith('FOLLOW')
-            assert invoke(1, 3, 240, 0).startswith('ADVANCE')
-            assert invoke(1, 22, 24, 0).startswith('TURN')
-            for _ in range(4):
-                send('H')
-                invoke(1, 25, 24, 90)
-            state = invoke(1, 10, 24, 0)
-            assert state.startswith('RETURN' if corner+1 == n*4 else 'FOLLOW'), state
-        send('H')
-        invoke(1, 35, 24, 0)
-        send('H')
-        assert invoke(1, 35, 24, 0) == 'DONE NONE %d %d 0 0' % (n, n*4)
-        assert send('G') == frame(session, 'D', n)
-        assert send('S') == frame(session, 'S')
-        print('PASS Q%d N%d' % (task, n))
-    session += 1
-    send('P', 1)
-    assert send('G') == frame(session, 'R', 32)
-    invoke(2)
-    assert send('G') == frame(session, 'X')
-    assert invoke(1, 1, 24, 0) == 'READY NONE 1 0 0 0'
+    def available(self, timeout):
+        return len(self.rx)
+
+    def read(self, n, timeout):
+        out = self.rx[:n]
+        del self.rx[:n]
+        return out
+
+    def select(self, task, laps):
+        class Config:
+            CHASSIS_Q1_LAPS = laps
+            CHASSIS_LOST_S = .5
+            CHASSIS_WAIT_S = 5.
+        self.car = Chassis(Config, self)
+        self.car.session = self.tick % 65535
+        self.car.select('Q%d' % task, self.tick / 100.)
+        self.reason = None
+        self.poll()
+        self.poll()
+        assert self.car.phase == 'MARK', self.car.phase
+
+    def poll(self):
+        now = self.tick / 100.
+        result = dict(captured_at=now, valid=True, aim_valid=True, ref_mm=0)
+        self.reason = self.car.poll(now, result, True)
+        if self.reason:
+            self.car.stop(self.reason)
+
+    def step(self, ticks, bits=0x18, rate=0):
+        while ticks:
+            count = min(10, ticks)
+            self.tick += count
+            state = self.invoke(1, count, bits, rate)
+            if not self.reason:
+                self.poll()
+            ticks -= count
+        return state
+
+
+def laps(process):
+    b = Bridge(process)
+    for task, n in [(1, i) for i in range(1, 6)] + [(4, 1), (5, 2)]:
+        b.select(task, n)
+        # Three black probes and an isolated fourth hit do not start the car.
+        assert b.step(3, 0x38).startswith('MARK')
+        assert b.step(1, 0x55).startswith('MARK')
+        assert b.step(1, 0x18).startswith('MARK')
+        assert b.step(2, 0x3C).startswith('FOLLOW')
+        start = b.tick
+        for lap in range(n):
+            assert b.step(50, 0xff).startswith('FOLLOW NONE %d %d' % (n, lap))
+            b.step(5)  # Brief flicker on the same stripe.
+            assert b.step(5, 0xF0).startswith('FOLLOW NONE %d %d' % (n, lap))
+            b.step(30)
+            # No gyro cues in Q1. Q4 and Q5 take opposite semicircles.
+            if task != 1:
+                for bend in range(2):
+                    direction = 1 if task == 4 else -1
+                    b.step(300, 0x60 if direction == 1 else 0x06, 60*direction)
+                    assert b.step(50).startswith('FOLLOW NONE %d %d' % (n, lap))
+                    assert len(b.car.timing.exits) == lap*2 + bend+1
+                    assert b.car.completed == lap
+            b.step(1, 0xFF)
+            b.step(3)
+            assert b.step(1, 0x55).startswith('FOLLOW')
+            state = b.step(1, 0x55)
+            if lap + 1 < n:
+                assert state.startswith('FOLLOW NONE %d %d' % (n, lap+1)), state
+        assert state == 'DONE NONE %d %d 0 0' % (n, n), state
+        finish = (b.tick - start)*10
+        b.step(30, 0xFF)
+        assert b.reason.startswith('DONE'), b.reason
+        assert b.car.timing.finish_ms == finish
+        assert len(b.car.timing.exits) == (0 if task == 1 else 2*n)
+        print('PASS Q%d N%d black stripe start + %d returns' % (task, n, n))
+
+
+def protection(process):
+    b = Bridge(process)
+    b.select(1, 1)
+    assert b.step(10).startswith('MARK')
+    b.invoke(2)
+    assert b.step(2, 0xFF).startswith('READY')
+    b.select(1, 1)
+    assert b.step(2, 0xFF).startswith('FOLLOW')
+    assert b.step(540, 0xFF).startswith('FOLLOW')
+    assert b.step(5, 0).startswith('FOLLOW')
+    assert b.step(4, 0xFF).startswith('FOLLOW')
+    b.step(100)
+    assert b.step(200, 0).startswith('FAULT LOST')
+
+
+def no_mark(process):
+    b = Bridge(process)
+    b.select(4, 1)
+    assert b.step(499).startswith('MARK')
+    assert b.step(1).startswith('FAULT MARK')
+    b.step(30)
+    assert b.reason == 'NO MARK'
 
 
 if __name__ == '__main__':
@@ -156,7 +245,7 @@ if __name__ == '__main__':
         subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I.',
                         'track_control.c', 'track_remote.c', '-x', 'c', '-', '-lm', '-o', exe],
                        cwd=ROOT, input=HARNESS, text=True, check=True)
-        for test in (check, laps):
+        for test in (check, laps, protection, no_mark):
             with subprocess.Popen([exe], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     test(proc)

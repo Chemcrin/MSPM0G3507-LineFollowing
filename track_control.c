@@ -1,5 +1,4 @@
-// Inspired by the original project's weighted line error, yaw-rate feedback,
-// yaw-angle corner control and PWM slew limiting. New digital-sensor controller.
+// Continuous line steering. Semicircle detection observes motion only.
 #include "track_control.h"
 #include "track_config.h"
 #include <math.h>
@@ -12,9 +11,8 @@ static float clip(float v, float lo, float hi)
 
 bool track_active(const TrackControl *c)
 {
-    return c->state == TRACK_FOLLOW || c->state == TRACK_APPROACH ||
-           c->state == TRACK_TURN || c->state == TRACK_RETURN ||
-           c->state == TRACK_SEARCH_RIGHT || c->state == TRACK_TEST;
+    return c->state == TRACK_FOLLOW || c->state == TRACK_MARK_WAIT ||
+           c->state == TRACK_TEST;
 }
 
 static void stop(TrackControl *c, TrackState state)
@@ -62,21 +60,21 @@ void track_start_stop(TrackControl *c, const TrackInput *in)
         calibrate_begin(c, in->now_ms);
         return; // A second press is needed after calibration finishes.
     }
-    if (!in->imu_ok || !in->line_ok || !in->black ||
-        fabsf(in->gyro_dps - c->bias) > 10.0f) {
+    if (!in->imu_ok || !in->line_ok || fabsf(in->gyro_dps - c->bias) > 10.0f) {
         return;
     }
-    c->corners = 0;
-    c->first_half_ms = c->final_half_ms = 0;
+    c->completed_laps = c->mark_frames = 0;
+    c->clear_ms = 0;
+    c->mark_armed = false;
+    c->entry_ms = c->exit_ms = c->last_lap_ms = c->finish_ms = 0;
+    c->bends = c->exit_index = c->candidate = 0;
+    c->in_bend = false;
     c->yaw = c->heading = c->rate = 0;
-    c->line_error = c->previous_error = c->rate_integral = 0;
-    c->rate_previous = c->rate_derivative = 0;
-    c->rate_derivative_ready = false;
-    c->corner_hold_ms = c->center_hold_ms = c->lost_ms = 0;
-    c->corner_armed = false;
+    c->line_error = c->previous_error = 0;
+    c->enter_hold_ms = c->exit_hold_ms = c->lost_ms = 0;
     c->error = TRACK_ERROR_NONE;
-    c->previous_ms = c->state_ms = c->run_ms = c->last_corner_ms = in->now_ms;
-    c->state = TRACK_FOLLOW;
+    c->previous_ms = c->state_ms = in->now_ms;
+    stop(c, TRACK_MARK_WAIT);
 }
 
 void track_next_laps(TrackControl *c)
@@ -138,13 +136,14 @@ static void drive(TrackControl *c, float base, float desired_rate,
     float damping = -TRACK_RATE_KD * c->rate_derivative;
     float proposed = clip(c->rate_integral + e * TRACK_RATE_KI * dt, -80, 80);
     float correction = e * TRACK_RATE_KP + proposed + damping;
-    // Anti-windup while either motor would saturate.
-    if (fabsf(base - correction) <= limit && fabsf(base + correction) <= limit) {
+    // Saturate the differential before either wheel would reverse.
+    float bound = fminf(base, limit - base);
+    if (fabsf(correction) <= bound || e * c->rate_integral < 0) {
         c->rate_integral = proposed;
     }
-    correction = e * TRACK_RATE_KP + c->rate_integral + damping;
-    float left = clip(base - correction, -limit, limit);
-    float right = clip(base + correction, -limit, limit);
+    correction = clip(e * TRACK_RATE_KP + c->rate_integral + damping, -bound, bound);
+    float left = base - correction;
+    float right = base + correction;
     float step = TRACK_PWM_SLEW_PER_S * dt;
     c->left_pwm += clip(left - c->left_pwm, -step, step);
     c->right_pwm += clip(right - c->right_pwm, -step, step);
@@ -166,6 +165,82 @@ static void test_update(TrackControl *c, uint32_t now)
         case 8: stop(c, TRACK_READY); break;
         default: break;
     }
+}
+
+// Optional timing anchors only. Each lap between black stripes has at most two.
+static void observe_bend(TrackControl *c, uint32_t t, uint32_t dt,
+                         bool visible, bool center)
+{
+    if (c->bends >= TRACK_BENDS_PER_LAP) { return; }
+    if (!c->in_bend) {
+        int8_t sign = c->rate > 0 ? 1 : -1;
+        if (!visible || fabsf(c->rate) < TRACK_BEND_ENTER_DPS) {
+            c->enter_hold_ms = 0;
+            if (center) { c->heading = c->yaw; }
+            return;
+        }
+        if (sign != c->candidate) { c->enter_hold_ms = 0; }
+        c->candidate = sign;
+        c->enter_hold_ms += dt;
+        if (c->enter_hold_ms < TRACK_BEND_ENTER_MS) { return; }
+        c->entry_ms = t - c->enter_hold_ms;
+        c->enter_hold_ms = 0;
+        c->in_bend = true;
+        return;
+    }
+    if (!center || fabsf(c->rate) > TRACK_BEND_EXIT_DPS) {
+        c->exit_hold_ms = 0;
+        return;
+    }
+    c->exit_hold_ms += dt;
+    if (c->exit_hold_ms < TRACK_BEND_EXIT_MS) { return; }
+    uint32_t exit = t - c->exit_hold_ms;
+    float delta = c->candidate * (c->yaw - c->heading);
+    c->exit_hold_ms = 0;
+    c->heading = c->yaw;
+    c->in_bend = false;
+    if (delta >= TRACK_BEND_MIN_DEG && delta <= TRACK_BEND_MAX_DEG &&
+        exit - c->entry_ms >= TRACK_BEND_MIN_MS) {
+        ++c->bends;
+        c->exit_index = c->completed_laps * TRACK_BENDS_PER_LAP + c->bends;
+        c->exit_ms = exit;
+    }
+}
+
+// Start and finish use the same physical mark. A continuously asserted
+// signal is one visit. Only a sustained narrow line re-arms the counter.
+static void update_mark(TrackControl *c, uint32_t now, uint32_t dt,
+                        bool mark, bool on_line)
+{
+    if (!mark) {
+        c->mark_frames = 0;
+        if (c->state == TRACK_FOLLOW && !c->mark_armed) {
+            c->clear_ms = on_line ? c->clear_ms + dt : 0;
+            if (c->clear_ms >= TRACK_MARK_CLEAR_MS) { c->mark_armed = true; }
+        }
+        return;
+    }
+    c->clear_ms = 0;
+    if (c->mark_frames >= TRACK_MARK_CONFIRM_FRAMES) { return; }
+    if (++c->mark_frames < TRACK_MARK_CONFIRM_FRAMES) { return; }
+    if (c->state == TRACK_MARK_WAIT) {
+        c->run_ms = c->last_lap_ms = now;
+        c->state = TRACK_FOLLOW;
+        return;
+    }
+    if (!c->mark_armed) { return; }
+    c->mark_armed = false;
+    c->last_lap_ms = now;
+    ++c->completed_laps;
+    if (c->completed_laps >= c->target_laps) {
+        c->finish_ms = now - c->run_ms;
+        stop(c, TRACK_DONE);
+        return;
+    }
+    c->bends = 0;
+    c->enter_hold_ms = c->exit_hold_ms = 0;
+    c->in_bend = false;
+    c->heading = c->yaw;
 }
 
 void track_update(TrackControl *c, const TrackInput *in)
@@ -218,86 +293,30 @@ void track_update(TrackControl *c, const TrackInput *in)
         track_fail(c, in->imu_ok ? TRACK_ERROR_LINE : TRACK_ERROR_IMU);
         return;
     }
-    if ((uint32_t)(in->now_ms - c->run_ms) >
-        (uint32_t)c->target_laps * TRACK_RUN_LIMIT_PER_LAP_MS) {
+    uint8_t n = count_black(in->black);
+    bool mark = n >= TRACK_MARK_MIN_PROBES;
+    if (c->state == TRACK_MARK_WAIT) {
+        if (in->now_ms - c->state_ms >= TRACK_MARK_WAIT_MS) {
+            track_fail(c, TRACK_ERROR_MARK);
+            return;
+        }
+        if (fabsf(in->gyro_dps - c->bias) > 10.0f) { c->mark_frames = 0; return; }
+        update_mark(c, in->now_ms, elapsed, mark, n != 0);
+        return;
+    }
+    if (in->now_ms - c->last_lap_ms > TRACK_RUN_LIMIT_PER_LAP_MS) {
         track_fail(c, TRACK_ERROR_LIMIT);
         return;
     }
+    update_mark(c, in->now_ms, elapsed, mark, n != 0);
+    if (c->state == TRACK_DONE) { return; }
 
     float dt = elapsed * 0.001f;
     float corrected = in->gyro_dps - c->bias;
     c->yaw += corrected * dt;
     c->rate += 0.3f * (corrected - c->rate);
-    uint8_t n = count_black(in->black);
-    bool center = (in->black & 0x18U) && n <= 3;
-
-    if (c->state == TRACK_TURN) {
-        float e = c->turn_target - c->yaw;
-        // Finish rotation by angle/rate. If probes miss the next edge, pivot
-        // right to reacquire it; a visible broad corner can resume following.
-        if (fabsf(e) < 6.0f && fabsf(c->rate) < 30.0f) {
-            c->center_hold_ms += (uint16_t)elapsed;
-        } else {
-            c->center_hold_ms = 0;
-        }
-        if (c->center_hold_ms >= 30U) {
-            ++c->corners;
-            c->heading = c->turn_target;
-            c->last_corner_ms = c->state_ms = in->now_ms;
-            c->rate_integral = 0;
-            c->corner_armed = false;
-            c->center_hold_ms = c->corner_hold_ms = c->lost_ms = 0;
-            c->line_error = c->previous_error = 0;
-            c->state = !n ? TRACK_SEARCH_RIGHT :
-                c->corners >= 4U * c->target_laps ? TRACK_RETURN : TRACK_FOLLOW;
-        } else {
-            float desired = clip(e * TRACK_TURN_ANGLE_KP,
-                                 -TRACK_MAX_RATE_DPS, TRACK_MAX_RATE_DPS);
-            // Overcome friction while far from the corner target.
-            if (e > 8.0f && desired < 35.0f) { desired = 35.0f; }
-            drive(c, 0, desired, TRACK_TURN_MAX_PWM, dt);
-            return;
-        }
-    }
-    if (c->state == TRACK_SEARCH_RIGHT) {
-        if (n) {
-            // End the right pivot immediately, then resume following next tick.
-            // stop() also clears PID history from before the open-loop search.
-            stop(c, c->corners >= 4U * c->target_laps ? TRACK_RETURN : TRACK_FOLLOW);
-            c->state_ms = c->last_corner_ms = in->now_ms;
-            c->center_hold_ms = c->corner_hold_ms = c->lost_ms = 0;
-            c->line_error = c->previous_error = 0;
-            return;
-        }
-        c->lost_ms += (uint16_t)elapsed;
-        if (c->lost_ms >= TRACK_LOST_LINE_MS) {
-            track_fail(c, TRACK_ERROR_LOST);
-            return;
-        }
-        float pwm = clip(TRACK_RIGHT_SEARCH_PWM, 0, TRACK_TURN_MAX_PWM);
-        float step = TRACK_PWM_SLEW_PER_S * dt;
-        // Positive-left / negative-right produces clockwise rotation.
-        c->left_pwm += clip(pwm - c->left_pwm, -step, step);
-        c->right_pwm += clip(-pwm - c->right_pwm, -step, step);
-        return;
-    }
-    if (c->state == TRACK_APPROACH) {
-        if ((uint32_t)(in->now_ms - c->state_ms) >= TRACK_CORNER_ADVANCE_MS) {
-            c->turn_target = c->heading + 90.0f;
-            c->state = TRACK_TURN;
-            c->state_ms = in->now_ms;
-            c->center_hold_ms = 0;
-            c->rate_integral = 0;
-        }
-        drive(c, TRACK_APPROACH_PWM,
-            clip((c->heading - c->yaw) * 3.0f, -60, 60), TRACK_MAX_PWM, dt);
-        return;
-    }
-    if (c->state == TRACK_RETURN &&
-        (uint32_t)(in->now_ms - c->state_ms) >= c->final_half_ms) {
-        stop(c, TRACK_DONE);
-        return;
-    }
+    bool center = (in->black & 0x18U) && !mark;
+    observe_bend(c, in->now_ms - c->run_ms, elapsed, n != 0, center);
 
     if (!n) {
         c->lost_ms += (uint16_t)elapsed;
@@ -305,46 +324,24 @@ void track_update(TrackControl *c, const TrackInput *in)
             track_fail(c, TRACK_ERROR_LOST);
             return;
         }
-        drive(c, TRACK_APPROACH_PWM,
-            clip((c->heading - c->yaw) * 3.0f, -60, 60), TRACK_MAX_PWM, dt);
-        c->corner_hold_ms = c->center_hold_ms = 0;
+        // Bridge only a short gap. Never drive toward a stale straight heading.
+        if (c->lost_ms > 120U) {
+            stop(c, c->state);
+        } else {
+            drive(c, TRACK_APPROACH_PWM, c->rate, TRACK_MAX_PWM, dt);
+        }
         return;
     }
     c->lost_ms = 0;
-    c->line_error += 0.4f * (position(in->black) - c->line_error);
+    c->line_error += 0.4f * ((mark ? 0.0f : position(in->black)) - c->line_error);
     float derivative = clip((c->line_error - c->previous_error) / dt, -100, 100);
     c->previous_error = c->line_error;
 
-    if (c->state == TRACK_FOLLOW) {
-        if (center) { c->center_hold_ms += (uint16_t)elapsed; }
-        else { c->center_hold_ms = 0; }
-        if (c->center_hold_ms >= 100U &&
-            (uint32_t)(in->now_ms - c->last_corner_ms) >= TRACK_CORNER_LOCKOUT_MS) {
-            c->corner_armed = true;
-        }
-        bool left_corner = count_black(in->black & 0xF0U) >= 3 &&
-                           (in->black & 0xC0U);
-        if (c->corner_armed && left_corner) {
-            c->corner_hold_ms += (uint16_t)elapsed;
-        } else {
-            c->corner_hold_ms = 0;
-        }
-        if (c->corner_hold_ms >= 30U) {
-            if (!c->corners) {
-                c->first_half_ms = in->now_ms - c->run_ms;
-                c->final_half_ms = TRACK_FINAL_HALF_MS ? TRACK_FINAL_HALF_MS :
-                    c->first_half_ms;
-            }
-            c->state = TRACK_APPROACH;
-            c->state_ms = in->now_ms;
-            c->corner_armed = false;
-            c->rate_integral = 0;
-            drive(c, TRACK_APPROACH_PWM, 0, TRACK_MAX_PWM, dt);
-            return;
-        }
-    }
-    float desired = clip(TRACK_LINE_KP * c->line_error +
-                         TRACK_LINE_KD * derivative,
+    // Retain the original gain in the middle and increase it continuously
+    // toward the edges so the probes can command a sustained curve.
+    float outer = clip((fabsf(c->line_error) - 0.5f) / 1.5f, 0, 1);
+    float gain = TRACK_LINE_KP + outer * (TRACK_BEND_LINE_KP - TRACK_LINE_KP);
+    float desired = clip(gain * c->line_error + TRACK_LINE_KD * derivative,
                          -TRACK_MAX_RATE_DPS, TRACK_MAX_RATE_DPS);
     // Reduce open-loop drive on large position errors.
     float base = TRACK_BASE_PWM - 20.0f * fabsf(c->line_error);
@@ -354,8 +351,7 @@ void track_update(TrackControl *c, const TrackInput *in)
 const char *track_state_name(TrackState state)
 {
     static const char *const names[] = {
-        "WAIT", "CAL", "READY", "FOLLOW", "ADVANCE", "TURN", "SEARCH_R",
-        "RETURN", "TEST", "DONE", "FAULT"
+        "WAIT", "CAL", "READY", "FOLLOW", "MARK", "TEST", "DONE", "FAULT"
     };
     return names[state];
 }
@@ -363,7 +359,7 @@ const char *track_state_name(TrackState state)
 const char *track_error_name(TrackError error)
 {
     static const char *const names[] = {
-        "NONE", "IMU", "LINE", "LOST", "TIMING", "LIMIT", "MOVING", "LINK"
+        "NONE", "IMU", "LINE", "LOST", "TIMING", "LIMIT", "MOVING", "LINK", "MARK"
     };
     return names[error];
 }

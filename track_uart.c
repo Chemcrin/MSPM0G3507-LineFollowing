@@ -25,6 +25,14 @@ void track_uart_init(void)
     NVIC_EnableIRQ(CAR_UART_INST_INT_IRQN);
 }
 
+static void queue_bytes(const uint8_t *data, unsigned size)
+{
+    for (unsigned i = 0; i < size; ++i) {
+        tx[end] = data[i];
+        end = (end + 1U) & MASK;
+    }
+}
+
 void track_uart_poll(TrackRemote *remote, TrackControl *car, const TrackInput *sample)
 {
     remote_tick(remote, car, sample->now_ms);
@@ -35,12 +43,13 @@ void track_uart_poll(TrackRemote *remote, TrackControl *car, const TrackInput *s
         tail = (tail + 1U) & MASK;
         if (!remote_receive(remote, car, sample, byte, reply)) { continue; }
         if (reply[3] == 'S' || reply[3] == 'A') { track_motor_stop(); }
-        if (((out - end - 1U) & MASK) >= REMOTE_FRAME) {
-            for (unsigned i = 0; i < REMOTE_FRAME; ++i) {
-                tx[end] = reply[i];
-                end = (end + 1U) & MASK;
-            }
+        unsigned available = (out - end - 1U) & MASK;
+        uint8_t timing[REMOTE_TIMING];
+        if (available >= REMOTE_TIMING + REMOTE_FRAME &&
+            remote_timing(car, reply, timing)) {
+            queue_bytes(timing, REMOTE_TIMING);
         }
+        if (available >= REMOTE_FRAME) { queue_bytes(reply, REMOTE_FRAME); }
     }
     if (!track_active(car)) { track_motor_stop(); }
     while (out != end && DL_UART_Main_transmitDataCheck(CAR_UART_INST, tx[out])) {

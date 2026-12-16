@@ -60,9 +60,9 @@ static void sensor_sample(void)
 static void display_prepare(uint32_t now)
 {
     char text[24];
-    snprintf(text, sizeof(text), "%s N:%u C:%u",
+    snprintf(text, sizeof(text), "%s N:%u L:%u",
         track_state_name(g_track.state), (unsigned)g_track.target_laps,
-        (unsigned)g_track.corners);
+        (unsigned)g_track.completed_laps);
     oled_debug_text(0, text);
     snprintf(text, sizeof(text), "ICM:%s IR:%s",
         input.imu_ok ? "OK" : "ERR", input.line_ok ? "OK" : "ERR");
@@ -72,17 +72,27 @@ static void display_prepare(uint32_t now)
     oled_debug_text(2, text);
     memcpy(text, "B:--------", 11);
     if (input.line_ok) {
+        unsigned count = 0;
         for (uint8_t i = 0; i < 8; ++i) {
             text[2U + i] = (input.black & (0x80U >> i)) ? '1' : '0';
+            count += text[2U + i] == '1';
         }
+        snprintf(text + 10, sizeof(text) - 10, " %u%s", count,
+                 count >= TRACK_MARK_MIN_PROBES ? " MARK" : "");
     }
     oled_debug_text(3, text);
     snprintf(text, sizeof(text), "L:%+ld R:%+ld /1000",
         (long)g_track.left_pwm, (long)g_track.right_pwm);
     oled_debug_text(4, text);
-    snprintf(text, sizeof(text), "G:%+ld T:%lus",
-        (long)(input.gyro_dps - g_track.bias),
-        (unsigned long)((now - g_track.run_ms) / 1000U));
+    if (g_track.state == TRACK_DONE) {
+        snprintf(text, sizeof(text), "DONE T:%lums", (unsigned long)g_track.finish_ms);
+    } else if (g_track.state == TRACK_MARK_WAIT) {
+        snprintf(text, sizeof(text), "T:0ms");
+    } else {
+        snprintf(text, sizeof(text), "G:%+ld T:%lus",
+            (long)(input.gyro_dps - g_track.bias),
+            (unsigned long)((now - g_track.run_ms) / 1000U));
+    }
     oled_debug_text(5, text);
     if (g_track.state == TRACK_FAULT) {
         snprintf(text, sizeof(text), "ERR:%s K1:RECAL",
@@ -96,6 +106,12 @@ static void display_prepare(uint32_t now)
         oled_debug_text(6, text);
     } else if (g_track.state == TRACK_CALIBRATE) {
         oled_debug_text(6, "CAL: KEEP CAR STILL");
+    } else if (g_track.state == TRACK_MARK_WAIT) {
+        oled_debug_text(6, "WAIT MARK K1:STOP");
+    } else if (g_track.exit_index && (g_track.state == TRACK_FOLLOW || g_track.state == TRACK_DONE)) {
+        snprintf(text, sizeof(text), "C%u T:%lums", (unsigned)g_track.exit_index,
+            (unsigned long)g_track.exit_ms);
+        oled_debug_text(6, text);
     } else {
         oled_debug_text(6, "K1:RUN/STOP K2:N");
     }

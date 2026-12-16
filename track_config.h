@@ -15,8 +15,6 @@
 #define TRACK_BASE_PWM 220.0f
 #define TRACK_MAX_PWM 400U
 #define TRACK_APPROACH_PWM 165.0f
-#define TRACK_TURN_MAX_PWM 270.0f
-#define TRACK_RIGHT_SEARCH_PWM 165.0f
 #define TRACK_TEST_PWM 150.0f
 #define TRACK_PWM_SLEW_PER_S 1800.0f
 #define TRACK_LEFT_SCALE 1000U
@@ -25,8 +23,6 @@
 #define TRACK_BASE_PWM 260.0f
 #define TRACK_MAX_PWM 450U
 #define TRACK_APPROACH_PWM 180.0f
-#define TRACK_TURN_MAX_PWM 300.0f
-#define TRACK_RIGHT_SEARCH_PWM 180.0f // Right pivot after a left turn misses the line.
 #define TRACK_TEST_PWM 180.0f
 #define TRACK_PWM_SLEW_PER_S 3000.0f
 #define TRACK_LEFT_SCALE 1000U
@@ -45,14 +41,29 @@
 #define TRACK_RATE_KI 0.8f
 #define TRACK_RATE_KD 0.05f // Measured-rate derivative -> PWM permille.
 
-#define TRACK_TURN_ANGLE_KP 2.80f
 #define TRACK_MAX_RATE_DPS 140.0f
 
-// Start at AB midpoint, travel counterclockwise. These need track calibration.
-#define TRACK_CORNER_ADVANCE_MS 220U // Probe-to-axle travel before pivoting.
-#define TRACK_CORNER_LOCKOUT_MS 500U
+// Stadium course: two straights joined by two semicircles. Both directions.
+#define TRACK_BENDS_PER_LAP 2U
+#define TRACK_BEND_ENTER_DPS 14.0f
+#define TRACK_BEND_EXIT_DPS 10.0f
+#define TRACK_BEND_ENTER_MS 120U
+#define TRACK_BEND_EXIT_MS 180U
+#define TRACK_BEND_MIN_DEG 155.0f
+#define TRACK_BEND_MAX_DEG 205.0f
+#define TRACK_BEND_MIN_MS 900U
+#define TRACK_BEND_LINE_KP 28.0f // Additional steering authority near outer probes.
 #define TRACK_LOST_LINE_MS 2000U
-#define TRACK_FINAL_HALF_MS 0U // 0: learn first half-edge time; >0: fixed time.
+
+// 5 cm black start/finish stripe. Any four probes may detect it.
+#define TRACK_MARK_MIN_PROBES 4U
+#define TRACK_MARK_CONFIRM_FRAMES 2U
+#define TRACK_MARK_CLEAR_MS 150U
+#define TRACK_MARK_WAIT_MS 5000U
+#if TRACK_MARK_MIN_PROBES < 2 || TRACK_MARK_MIN_PROBES > 8 || TRACK_MARK_CONFIRM_FRAMES < 1 || TRACK_MARK_CONFIRM_FRAMES > 255
+#error Invalid start stripe settings
+#endif
+
 #define TRACK_WARMUP_MS 20000U
 #define TRACK_CALIBRATION_SAMPLES 150U // 1.5 s stationary at 100 Hz.
 #define TRACK_RUN_LIMIT_PER_LAP_MS 30000U

@@ -2,16 +2,34 @@
 #include <string.h>
 
 // A5, session LE16, opcode, argument, CRC-8/ATM over bytes 0..4.
-static uint8_t crc8(const uint8_t *p)
+static uint8_t crc8(const uint8_t *p, unsigned length)
 {
     uint8_t crc = 0;
-    for (unsigned i = 0; i < REMOTE_FRAME - 1U; ++i) {
+    for (unsigned i = 0; i < length; ++i) {
         crc ^= p[i];
         for (unsigned j = 0; j < 8; ++j) {
             crc = (crc << 1) ^ ((crc & 0x80U) ? 7U : 0U);
         }
     }
     return crc;
+}
+
+// Optional timing packet precedes the standard R/D reply. Re-send the latest
+// exit on every heartbeat so a dropped report cannot shift a calibration mark.
+bool remote_timing(const TrackControl *car, const uint8_t reply[REMOTE_FRAME],
+                   uint8_t data[REMOTE_TIMING])
+{
+    if (reply[3] != 'D' && (reply[3] != 'R' || !car->exit_index)) { return false; }
+    data[0] = 0x5A;
+    data[1] = reply[1];
+    data[2] = reply[2];
+    data[3] = car->exit_index;
+    for (unsigned i = 0; i < 3; ++i) {
+        data[4+i] = (uint8_t)(car->exit_ms >> (8*i));
+        data[7+i] = (uint8_t)(car->finish_ms >> (8*i));
+    }
+    data[10] = crc8(data, 10);
+    return true;
 }
 
 void remote_stop(TrackRemote *r, TrackControl *car, uint32_t now)
@@ -68,7 +86,7 @@ static uint8_t command(TrackRemote *r, TrackControl *car, const TrackInput *in,
         car->target_laps = r->task == 1 ? (arg ? arg : previous) :
                            r->task == 4 ? 1 : 2;
         track_start_stop(car, in);
-        if (car->state != TRACK_FOLLOW) {
+        if (car->state != TRACK_MARK_WAIT) {
             car->target_laps = previous;
             r->task = 0;
             return 'B';
@@ -78,9 +96,10 @@ static uint8_t command(TrackRemote *r, TrackControl *car, const TrackInput *in,
     }
     *value = car->target_laps;
     if (!r->running) { return 'A'; }
+    if (car->state == TRACK_MARK_WAIT) { return 'W'; }
     if (car->state == TRACK_DONE) { return 'D'; }
     if (!track_active(car)) { return 'X'; }
-    *value = (car->target_laps << 5) | car->corners;
+    *value = (car->target_laps << 5) | car->completed_laps;
     return 'R';
 }
 
@@ -90,7 +109,7 @@ bool remote_receive(TrackRemote *r, TrackControl *car, const TrackInput *in,
     if (!r->used && byte != 0xA5) { return false; }
     r->frame[r->used++] = byte;
     if (r->used < REMOTE_FRAME) { return false; }
-    if (crc8(r->frame) != r->frame[5]) {
+    if (crc8(r->frame, 5) != r->frame[5]) {
         // Keep any embedded prefix so a dropped byte costs at most one frame.
         do {
             --r->used;
@@ -103,6 +122,6 @@ bool remote_receive(TrackRemote *r, TrackControl *car, const TrackInput *in,
     uint16_t id = reply[1] | ((uint16_t)reply[2] << 8);
     reply[4] = 0;
     reply[3] = command(r, car, in, id, r->frame[3], r->frame[4], &reply[4]);
-    reply[5] = crc8(reply);
+    reply[5] = crc8(reply, 5);
     return true;
 }
