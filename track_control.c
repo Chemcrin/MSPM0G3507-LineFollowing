@@ -363,7 +363,7 @@ const char *track_state_name(TrackState state)
 const char *track_error_name(TrackError error)
 {
     static const char *const names[] = {
-        "NONE", "IMU", "LINE", "LOST", "TIMING", "LIMIT", "MOVING"
+        "NONE", "IMU", "LINE", "LOST", "TIMING", "LIMIT", "MOVING", "LINK"
     };
     return names[error];
 }

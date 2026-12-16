@@ -8,14 +8,36 @@
 #define TRACK_YAW_AXIS 2        // ICM42688 Z axis is vertical.
 #define TRACK_YAW_SIGN -1       // Raw gyro is negative on this car's CCW turn.
 
-// Motor commands are PWM permille, not measured wheel speed.
+// 12 V brushed motors on DRV8701E. Duty in permille, no encoder feedback.
+// The 21.3:1 gearbox does not determine loaded wheel RPM. Tune on the car.
+#define TRACK_MOTOR_MODEL 370
+#if TRACK_MOTOR_MODEL == 370
+#define TRACK_BASE_PWM 220.0f
+#define TRACK_MAX_PWM 400U
+#define TRACK_APPROACH_PWM 165.0f
+#define TRACK_TURN_MAX_PWM 270.0f
+#define TRACK_RIGHT_SEARCH_PWM 165.0f
+#define TRACK_TEST_PWM 150.0f
+#define TRACK_PWM_SLEW_PER_S 1800.0f
+#define TRACK_LEFT_SCALE 1000U
+#define TRACK_RIGHT_SCALE 1000U
+#elif TRACK_MOTOR_MODEL == 310
 #define TRACK_BASE_PWM 260.0f
-#define TRACK_MAX_PWM 450.0f
+#define TRACK_MAX_PWM 450U
 #define TRACK_APPROACH_PWM 180.0f
 #define TRACK_TURN_MAX_PWM 300.0f
 #define TRACK_RIGHT_SEARCH_PWM 180.0f // Right pivot after a left turn misses the line.
 #define TRACK_TEST_PWM 180.0f
 #define TRACK_PWM_SLEW_PER_S 3000.0f
+#define TRACK_LEFT_SCALE 1000U
+#define TRACK_RIGHT_SCALE 1000U
+#else
+#error Unsupported TRACK_MOTOR_MODEL
+#endif
+#if TRACK_MAX_PWM > 1000U || TRACK_LEFT_SCALE > 1500U || TRACK_RIGHT_SCALE > 1500U
+#error Invalid motor duty or trim
+#endif
+
 #define TRACK_LINE_KP 11.0f // Line position -> deg/s.
 #define TRACK_LINE_KD 0.35f
 

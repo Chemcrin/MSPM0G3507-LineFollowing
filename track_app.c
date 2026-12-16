@@ -3,6 +3,7 @@
 #include "track_control.h"
 #include "track_config.h"
 #include "track_motor.h"
+#include "track_uart.h"
 #include "debug_bus.h"
 #include "sensor_debug.h"
 #include "oled_debug.h"
@@ -12,6 +13,7 @@
 // Add g_track to CCS Expressions for live debugging.
 TrackControl g_track;
 static TrackInput input;
+static TrackRemote remote;
 static uint32_t last_control_ms, last_display_ms, last_retry_ms;
 
 typedef struct {
@@ -97,7 +99,12 @@ static void display_prepare(uint32_t now)
     } else {
         oled_debug_text(6, "K1:RUN/STOP K2:N");
     }
-    oled_debug_text(7, "K3:MOTOR TEST");
+    if (remote.task) {
+        snprintf(text, sizeof(text), "UART Q%u K1:STOP", (unsigned)remote.task);
+        oled_debug_text(7, text);
+    } else {
+        oled_debug_text(7, "K3:MOTOR TEST");
+    }
     oled_debug_refresh_begin();
 }
 
@@ -121,6 +128,7 @@ void track_app_init(void)
     g_sensor_debug.oled_ok = oled_debug_init(&address);
     g_sensor_debug.oled_address = address;
     (void)icm_debug_init();
+    track_uart_init();
     last_control_ms = last_retry_ms = g_debug_ms;
 }
 
@@ -133,19 +141,29 @@ void track_app_poll(void)
     bool k1 = key_pressed(&keys[0], now);
     bool k2 = key_pressed(&keys[1], now);
     bool k3 = key_pressed(&keys[2], now);
-    if (k1) {
-        input.now_ms = now;
+    input.now_ms = now;
+    bool was_active = track_active(&g_track);
+    bool owned = remote.task != 0;
+    track_uart_poll(&remote, &g_track, &input);
+    if (k1 && (owned || remote.task || was_active)) {
+        remote_stop(&remote, &g_track, now);
+        track_motor_stop();
+    } else if (k1) {
         if (!track_active(&g_track)) { g_motor_timeout = 0; }
         track_start_stop(&g_track, &input);
         if (!track_active(&g_track)) { track_motor_stop(); }
-    } else if (k2) {
+    } else if (k2 && !remote.task) {
         track_next_laps(&g_track);
-    } else if (k3) {
+    } else if (k3 && !remote.task) {
         // Test always starts with a stopped output, even following a fault.
         if (!track_active(&g_track)) { g_motor_timeout = 0; }
         track_motor_test(&g_track, now);
     }
 
+    // Starting on a sample boundary must not trigger a zero-dt timing fault.
+    if (track_active(&g_track) && g_track.previous_ms == now) {
+        last_control_ms = now;
+    }
     if ((uint32_t)(now - last_control_ms) >= TRACK_CONTROL_PERIOD_MS) {
         sensor_sample();
         last_control_ms = input.now_ms;

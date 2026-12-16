@@ -29,3 +29,14 @@ sensorI2C.advAnalogGlitchFilter = "DISABLED";
 sensorI2C.peripheral.$assign = "I2C0";
 sensorI2C.peripheral.sdaPin.$assign = "PA0";
 sensorI2C.peripheral.sclPin.$assign = "PA1";
+
+// MaixCAM2 U2 -> UART1. Keep UART0 available for the USB bridge.
+const UART = scripting.addModule("/ti/driverlib/UART", {}, false);
+const car = UART.addInstance();
+car.$name = "CAR_UART";
+car.peripheral.$assign = "UART1";
+car.peripheral.txPin.$assign = "PA8";
+car.peripheral.rxPin.$assign = "PA9";
+car.targetBaudRate = 115200;
+car.enableFIFO = false;
+car.enabledInterrupts = ["RX"];
