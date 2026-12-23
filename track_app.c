@@ -208,4 +208,5 @@ void track_app_poll(void)
     if (g_sensor_debug.oled_ok && (uint32_t)(g_debug_ms - last_control_ms) < 5U) {
         g_sensor_debug.oled_ok = oled_debug_refresh_step();
     }
+    track_uart_log_idle(&g_track, g_debug_ms);
 }
