@@ -64,7 +64,7 @@
 #error Invalid start stripe settings
 #endif
 
-#define TRACK_WARMUP_MS 20000U
+#define TRACK_WARMUP_MS 5000U
 #define TRACK_CALIBRATION_SAMPLES 150U // 1.5 s stationary at 100 Hz.
 #define TRACK_RUN_LIMIT_PER_LAP_MS 30000U
 #define TRACK_CONTROL_PERIOD_MS 10U
