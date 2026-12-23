@@ -1,3 +1,15 @@
+# 天猛星 MSPM0G3507 循迹底盘
+
+> **2026-12-23 待排查**　电源灯亮、OLED 黑屏、Q1 未起跑。已通过串口引导程序烧录并校验。台架出现 `FAULT/IMU`，场地 U2 未收到回包。请先看 [12 月 24 日联调交接单](HANDOFF-2026-12-23.md)。
+
+| 入口 | 内容 |
+| --- | --- |
+| [循迹程序说明](循迹程序说明.md) | 接线、按键、停车诊断和起停协议 |
+| [固件构建脚本](tools/build_board.py) | 使用 TI 工具链从源码生成 `build/empty.out` 和 `build/empty.hex` |
+| [MaixCAM2 停车联调](https://github.com/Chemcrin/MaixCAM2-TargetCenter/blob/e4d3bb7756706004833fa8328f590e7c249e2a2f/docs/天猛星停车联调.md) | 上位机接线、独立测试脚本及双向收发判断 |
+
+以下内容来自 TI 原始空工程模板。当前小车的接线与操作以本页上方两份中文文档为准。
+
 ## Example Summary
 
 Empty project using DriverLib.
